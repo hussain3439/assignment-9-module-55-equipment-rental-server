@@ -29,6 +29,7 @@ const database = connectClient.db("equipmentDB");
 const usersCollection = database.collection("user");
 const equipmentsCollection = database.collection("equipments");
 const bookingsCollection = database.collection("bookings");
+const favoritesCollection = database.collection("favorites");
 
 app.get("/", async (req, res) => {
   res.send({ msg: "The equipment is fine!" });
@@ -163,7 +164,7 @@ app.post("/bookings", async (req, res) => {
     specialInstructions,
   } = req.body;
 
-  // Check required fields
+  // 1. Required field validation
   if (
     !equipmentId ||
     !customerId ||
@@ -179,7 +180,15 @@ app.post("/bookings", async (req, res) => {
     });
   }
 
-  // Find equipment
+  // 2. Validate equipment ID
+  if (!ObjectId.isValid(equipmentId)) {
+    return res.status(400).send({
+      success: false,
+      message: "Invalid equipment ID",
+    });
+  }
+
+  // 3. Find equipment
   const equipment = await equipmentsCollection.findOne({
     _id: new ObjectId(equipmentId),
   });
@@ -191,7 +200,7 @@ app.post("/bookings", async (req, res) => {
     });
   }
 
-  // Validate quantity
+  // 5. Validate quantity
   const requestedQuantity = Number(quantity);
 
   if (
@@ -205,9 +214,18 @@ app.post("/bookings", async (req, res) => {
     });
   }
 
-  // Validate dates
-  const start = new Date(startDate);
-  const end = new Date(endDate);
+  // 6. Validate dates
+  const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+
+  if (!datePattern.test(startDate) || !datePattern.test(endDate)) {
+    return res.status(400).send({
+      success: false,
+      message: "Invalid date format",
+    });
+  }
+
+  const start = new Date(`${startDate}T00:00:00Z`);
+  const end = new Date(`${endDate}T00:00:00Z`);
 
   if (
     Number.isNaN(start.getTime()) ||
@@ -220,23 +238,41 @@ app.post("/bookings", async (req, res) => {
     });
   }
 
-  // Calculate rental days
-  const rentalDays = (end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24);
+  // 7. Calculate rental days
+  const rentalDays = Math.round(
+    (end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24),
+  );
 
-  // Calculate rental units
+  // 8. এক পিরিয়ডে কত দিন, তারপর ১ দিনের দাম
   const periodDays =
     equipment.rentalType === "daily"
       ? 1
       : equipment.rentalType === "weekly"
         ? 7
-        : 30;
+        : equipment.rentalType === "monthly"
+          ? 30
+          : 0;
 
-  const rentalUnits = Math.ceil(rentalDays / periodDays);
+  if (!periodDays) {
+    return res.status(400).send({
+      success: false,
+      message: "Invalid rental type",
+    });
+  }
 
-  // Calculate total amount
-  const totalAmount = equipment.price * rentalUnits * requestedQuantity;
+  const pricePerDay = Number(equipment.price) / periodDays;
 
-  // Prepare booking data
+  // 9. Total = ১ দিনের দাম × দিন × quantity, গোল শুধু শেষে
+  const totalAmount = Math.round(pricePerDay * rentalDays * requestedQuantity);
+
+  if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
+    return res.status(400).send({
+      success: false,
+      message: "Invalid booking amount",
+    });
+  }
+
+  // 10. Create booking object
   const bookingData = {
     equipmentId: equipment._id.toString(),
     equipmentName: equipment.name,
@@ -249,10 +285,9 @@ app.post("/bookings", async (req, res) => {
     startDate,
     endDate,
     rentalDays,
-    rentalUnits,
     quantity: requestedQuantity,
 
-    price: equipment.price,
+    price: Number(equipment.price),
     rentalType: equipment.rentalType,
     totalAmount,
 
@@ -265,16 +300,82 @@ app.post("/bookings", async (req, res) => {
     createdAt: new Date(),
   };
 
-  // Save booking
+  // 11. Save to MongoDB
   const result = await bookingsCollection.insertOne(bookingData);
 
-  res.status(201).send({
-    success: true,
-    message: "Booking created successfully",
-    bookingId: result.insertedId,
-  });
+  res.send(result);
+});
+app.get("/bookings", async (req, res) => {
+  const query = {};
+  if (req.query.customerId) {
+    query.customerId = req.query.customerId;
+  }
+  if (!query.customerId) {
+    return res.status(400).send({
+      success: false,
+      message: "customerId is required",
+    });
+  }
+  const result = await bookingsCollection
+    .find(query)
+    .sort({ createdAt: -1 })
+    .toArray();
+  res.send(result);
 });
 
+// favorites related apis:
+app.post("/favorites", async (req, res) => {
+  const data = req.body;
+  // Check already favorite
+  const existingFavorite = await favoritesCollection.findOne({
+    customerId: data.customerId,
+    equipmentId: data.equipmentId,
+  });
+  if (existingFavorite) {
+    return res.status(409).send({
+      success: false,
+      message: "You have already added this equipment to favorites",
+    });
+  }
+  const favoriteData = {
+    ...data,
+    createdAt: new Date(),
+  };
+  const result = await favoritesCollection.insertOne(favoriteData);
+  res.send(result);
+});
+// already favorites ki na?!
+app.get("/favorites/check", async (req, res) => {
+  const { customerId, equipmentId } = req.query;
+
+  const favorite = await favoritesCollection.findOne({
+    customerId,
+    equipmentId,
+  });
+
+  res.send({
+    isFavorite: !!favorite,
+  });
+});
+// show all favorites:
+app.get("/favorites", async (req, res) => {
+  const query = {};
+  if (req.query.customerId) {
+    query.customerId = req.query.customerId;
+  }
+  const result = await favoritesCollection
+    .find(query)
+    .sort({ createdAt: -1 })
+    .toArray();
+  res.send(result);
+});
+// delete favorites:
+app.delete("/favorites/:id", async (req, res) => {
+  const id = req.params.id;
+  const query = { _id: new ObjectId(id) };
+  const result = await favoritesCollection.deleteOne(query);
+  res.send(result);
+});
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
 });
