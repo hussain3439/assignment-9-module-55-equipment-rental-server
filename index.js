@@ -2,8 +2,10 @@ import express from "express";
 import cors from "cors";
 import { MongoClient, ObjectId } from "mongodb";
 import "dotenv/config";
+import Stripe from "stripe";
 
 const PORT = process.env.PORT || 5000;
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
 const app = express();
 
@@ -106,15 +108,42 @@ app.get("/equipments", async (req, res) => {
     sortOption = { price: 1 };
   } else if (req.query.sort === "price-desc") {
     sortOption = { price: -1 };
-  } else if (req.query.sort === "recent") {
+  } else if (req.query.sort === "recently-added") {
     sortOption = { _id: -1 };
   }
+
+  // 3. Pagination
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 6));
+
+  // kotogulo Data Skip hobe
+  const skip = (page - 1) * limit;
+
+  // 4. Total Matching Equipment
+  const total = await equipmentsCollection.countDocuments(query);
 
   const result = await equipmentsCollection
     .find(query)
     .sort(sortOption)
+    .skip(skip)
+    .limit(limit)
     .toArray();
-  res.send(result);
+
+  // 6. Total Pages
+  const totalPages = Math.ceil(total / limit);
+
+  // 7. Response
+  res.send({
+    success: true,
+    equipments: result,
+    pagination: {
+      total,
+      page,
+      limit,
+      totalPages,
+    },
+  });
+
   // console.log(result, 'all equepments')
 });
 app.get("/featured-equipments", async (req, res) => {
@@ -133,7 +162,7 @@ app.get("/equipments/:id", async (req, res) => {
   const id = req.params.id;
   const query = { _id: new ObjectId(id) };
   const result = await equipmentsCollection.findOne(query);
-  console.log(result);
+  // console.log(result);
   res.send(result);
 });
 
@@ -263,8 +292,9 @@ app.post("/bookings", async (req, res) => {
   const pricePerDay = Number(equipment.price) / periodDays;
 
   // 9. Total = ১ দিনের দাম × দিন × quantity, গোল শুধু শেষে
-  const totalAmount = Math.round(pricePerDay * rentalDays * requestedQuantity);
-
+  const totalAmount = Number(
+    (pricePerDay * rentalDays * requestedQuantity).toFixed(2),
+  );
   if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
     return res.status(400).send({
       success: false,
@@ -310,17 +340,143 @@ app.get("/bookings", async (req, res) => {
   if (req.query.customerId) {
     query.customerId = req.query.customerId;
   }
-  if (!query.customerId) {
-    return res.status(400).send({
-      success: false,
-      message: "customerId is required",
-    });
-  }
   const result = await bookingsCollection
     .find(query)
     .sort({ createdAt: -1 })
     .toArray();
   res.send(result);
+});
+
+// payment related apis:
+app.post("/create-checkout-session", async (req, res) => {
+  try {
+    const { bookingId } = req.body;
+
+    // 1. bookingId ঠিক আছে কিনা দেখা
+    if (!bookingId || !ObjectId.isValid(bookingId)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    // 2. Database থেকে booking খুঁজে বের করা
+    const booking = await bookingsCollection.findOne({
+      _id: new ObjectId(bookingId),
+    });
+
+    if (!booking) {
+      return res.status(404).send({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    // 3. আগেই পেমেন্ট হয়ে গেলে আবার নেওয়া যাবে না
+    if (booking.paymentStatus === "paid") {
+      return res.status(400).send({
+        success: false,
+        message: "This booking is already paid",
+      });
+    }
+
+    // 4. Stripe-এ checkout session বানানো
+    const session = await stripe.checkout.sessions.create({
+      mode: "payment",
+      line_items: [
+        {
+          price_data: {
+            currency: "usd",
+            product_data: {
+              name: booking.equipmentName,
+              description: `${booking.startDate} to ${booking.endDate} (${booking.rentalDays} days) x ${booking.quantity} item`,
+            },
+            // Stripe সেন্টে হিসাব করে, তাই ১০০ দিয়ে গুণ
+            unit_amount: Math.round(booking.totalAmount * 100),
+          },
+          quantity: 1,
+        },
+      ],
+      customer_email: booking.customerEmail,
+      metadata: {
+        bookingId: booking._id.toString(),
+      },
+      success_url: `${process.env.CLIENT_URL}/payments/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${process.env.CLIENT_URL}/dashboard/customer/my-rentals`,
+    });
+
+    // 5. Stripe-এর পেমেন্ট পেজের লিংক পাঠানো
+    res.send({ success: true, url: session.url });
+  } catch (error) {
+    console.log(error);
+    res.status(500).send({ success: false, message: error.message });
+  }
+});
+app.get("/verify-payment", async (req, res) => {
+  try {
+    const { session_id } = req.query;
+
+    if (!session_id) {
+      return res.status(400).send({
+        success: false,
+        message: "Session ID is required",
+      });
+    }
+
+    // 1. Stripe থেকে session-এর তথ্য আনা
+    const session = await stripe.checkout.sessions.retrieve(session_id);
+
+    const isPaid = session.payment_status === "paid";
+    const bookingId = session.metadata?.bookingId;
+
+    // 2. পেমেন্ট হয়ে থাকলে booking "paid" করা
+    if (isPaid && bookingId && ObjectId.isValid(bookingId)) {
+      await bookingsCollection.updateOne(
+        { _id: new ObjectId(bookingId), paymentStatus: "unpaid" },
+        {
+          $set: {
+            paymentStatus: "paid",
+            paidAt: new Date(),
+            stripeSessionId: session.id,
+          },
+        }
+      );
+    }
+
+    // 3. Booking-এর তথ্য database থেকে আনা
+    let booking = null;
+
+    if (bookingId && ObjectId.isValid(bookingId)) {
+      booking = await bookingsCollection.findOne({
+        _id: new ObjectId(bookingId),
+      });
+    }
+
+    // 4. Client-এ শুধু দরকারি তথ্য পাঠানো
+    res.send({
+      success: true,
+      paid: isPaid,
+      amount: session.amount_total / 100,
+      email: session.customer_email,
+      sessionId: session.id,
+      booking: booking
+        ? {
+            _id: booking._id.toString(),
+            equipmentName: booking.equipmentName,
+            startDate: booking.startDate,
+            endDate: booking.endDate,
+            rentalDays: booking.rentalDays,
+            quantity: booking.quantity,
+            totalAmount: booking.totalAmount,
+            paymentStatus: booking.paymentStatus,
+            paidAt: booking.paidAt,
+          }
+        : null,
+    });
+  } catch (error) {
+    console.log(error);
+    res.status(500).send({ success: false, message: error.message });
+  }
 });
 
 // favorites related apis:
@@ -376,6 +532,7 @@ app.delete("/favorites/:id", async (req, res) => {
   const result = await favoritesCollection.deleteOne(query);
   res.send(result);
 });
+
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
 });
