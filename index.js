@@ -346,138 +346,184 @@ app.get("/bookings", async (req, res) => {
     .toArray();
   res.send(result);
 });
+app.get("/bookings/:id", async (req, res) => {
+  const { id } = req.params;
+  const query = { _id: new ObjectId(id) };
+  const booking = await bookingsCollection.findOne(query);
+  res.send({
+    success: true,
+    booking,
+  }); // object
+});
+// webhook pathc api:
+app.patch("/bookings/:id/payment", async (req, res) => {
+  try {
+    // 1. গোপন চাবি মেলানো (যেন যে কেউ এই API কল করে paid করতে না পারে)
+    const secret = req.headers["x-internal-secret"];
+    if (!process.env.INTERNAL_API_SECRET || secret !== process.env.INTERNAL_API_SECRET) {
+      return res.status(401).send({ success: false, message: "Unauthorized" });
+    }
+
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .send({ success: false, message: "Invalid booking ID" });
+    }
+
+    const { paymentIntentId } = req.body;
+
+    // 2. unpaid থাকলেই paid করো (দুইবার আপডেট হবে না)
+    const result = await bookingsCollection.updateOne(
+      { _id: new ObjectId(id), paymentStatus: { $ne: "paid" } },
+      {
+        $set: {
+          paymentStatus: "paid",
+          paymentIntentId: paymentIntentId || "",
+          paidAt: new Date(),
+        },
+      },
+    );
+
+    res.send({ success: true, modifiedCount: result.modifiedCount });
+  } catch (error) {
+    console.error("Payment update error:", error);
+    res.status(500).send({ success: false, message: "Something went wrong" });
+  }
+});
 
 // payment related apis:
-app.post("/create-checkout-session", async (req, res) => {
-  try {
-    const { bookingId } = req.body;
+// app.post("/create-checkout-session", async (req, res) => {
+//   try {
+//     const { bookingId } = req.body;
 
-    // 1. bookingId ঠিক আছে কিনা দেখা
-    if (!bookingId || !ObjectId.isValid(bookingId)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid booking ID",
-      });
-    }
+//     // 1. bookingId ঠিক আছে কিনা দেখা
+//     if (!bookingId || !ObjectId.isValid(bookingId)) {
+//       return res.status(400).send({
+//         success: false,
+//         message: "Invalid booking ID",
+//       });
+//     }
 
-    // 2. Database থেকে booking খুঁজে বের করা
-    const booking = await bookingsCollection.findOne({
-      _id: new ObjectId(bookingId),
-    });
+//     // 2. Database থেকে booking খুঁজে বের করা
+//     const booking = await bookingsCollection.findOne({
+//       _id: new ObjectId(bookingId),
+//     });
 
-    if (!booking) {
-      return res.status(404).send({
-        success: false,
-        message: "Booking not found",
-      });
-    }
+//     if (!booking) {
+//       return res.status(404).send({
+//         success: false,
+//         message: "Booking not found",
+//       });
+//     }
 
-    // 3. আগেই পেমেন্ট হয়ে গেলে আবার নেওয়া যাবে না
-    if (booking.paymentStatus === "paid") {
-      return res.status(400).send({
-        success: false,
-        message: "This booking is already paid",
-      });
-    }
+//     // 3. আগেই পেমেন্ট হয়ে গেলে আবার নেওয়া যাবে না
+//     if (booking.paymentStatus === "paid") {
+//       return res.status(400).send({
+//         success: false,
+//         message: "This booking is already paid",
+//       });
+//     }
 
-    // 4. Stripe-এ checkout session বানানো
-    const session = await stripe.checkout.sessions.create({
-      mode: "payment",
-      line_items: [
-        {
-          price_data: {
-            currency: "usd",
-            product_data: {
-              name: booking.equipmentName,
-              description: `${booking.startDate} to ${booking.endDate} (${booking.rentalDays} days) x ${booking.quantity} item`,
-            },
-            // Stripe সেন্টে হিসাব করে, তাই ১০০ দিয়ে গুণ
-            unit_amount: Math.round(booking.totalAmount * 100),
-          },
-          quantity: 1,
-        },
-      ],
-      customer_email: booking.customerEmail,
-      metadata: {
-        bookingId: booking._id.toString(),
-      },
-      success_url: `${process.env.CLIENT_URL}/payments/success?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${process.env.CLIENT_URL}/dashboard/customer/my-rentals`,
-    });
+//     // 4. Stripe-এ checkout session বানানো
+//     const session = await stripe.checkout.sessions.create({
+//       mode: "payment",
+//       line_items: [
+//         {
+//           price_data: {
+//             currency: "usd",
+//             product_data: {
+//               name: booking.equipmentName,
+//               description: `${booking.startDate} to ${booking.endDate} (${booking.rentalDays} days) x ${booking.quantity} item`,
+//             },
+//             // Stripe সেন্টে হিসাব করে, তাই ১০০ দিয়ে গুণ
+//             unit_amount: Math.round(booking.totalAmount * 100),
+//           },
+//           quantity: 1,
+//         },
+//       ],
+//       customer_email: booking.customerEmail,
+//       metadata: {
+//         bookingId: booking._id.toString(),
+//       },
+//       success_url: `${process.env.CLIENT_URL}/payments/success?session_id={CHECKOUT_SESSION_ID}`,
+//       cancel_url: `${process.env.CLIENT_URL}/dashboard/customer/my-rentals`,
+//     });
 
-    // 5. Stripe-এর পেমেন্ট পেজের লিংক পাঠানো
-    res.send({ success: true, url: session.url });
-  } catch (error) {
-    console.log(error);
-    res.status(500).send({ success: false, message: error.message });
-  }
-});
-app.get("/verify-payment", async (req, res) => {
-  try {
-    const { session_id } = req.query;
+//     // 5. Stripe-এর পেমেন্ট পেজের লিংক পাঠানো
+//     res.send({ success: true, url: session.url });
+//   } catch (error) {
+//     console.log(error);
+//     res.status(500).send({ success: false, message: error.message });
+//   }
+// });
+// app.get("/verify-payment", async (req, res) => {
+//   try {
+//     const { session_id } = req.query;
 
-    if (!session_id) {
-      return res.status(400).send({
-        success: false,
-        message: "Session ID is required",
-      });
-    }
+//     if (!session_id) {
+//       return res.status(400).send({
+//         success: false,
+//         message: "Session ID is required",
+//       });
+//     }
 
-    // 1. Stripe থেকে session-এর তথ্য আনা
-    const session = await stripe.checkout.sessions.retrieve(session_id);
+//     // 1. Stripe থেকে session-এর তথ্য আনা
+//     const session = await stripe.checkout.sessions.retrieve(session_id);
 
-    const isPaid = session.payment_status === "paid";
-    const bookingId = session.metadata?.bookingId;
+//     const isPaid = session.payment_status === "paid";
+//     const bookingId = session.metadata?.bookingId;
 
-    // 2. পেমেন্ট হয়ে থাকলে booking "paid" করা
-    if (isPaid && bookingId && ObjectId.isValid(bookingId)) {
-      await bookingsCollection.updateOne(
-        { _id: new ObjectId(bookingId), paymentStatus: "unpaid" },
-        {
-          $set: {
-            paymentStatus: "paid",
-            paidAt: new Date(),
-            stripeSessionId: session.id,
-          },
-        }
-      );
-    }
+//     // 2. পেমেন্ট হয়ে থাকলে booking "paid" করা
+//     if (isPaid && bookingId && ObjectId.isValid(bookingId)) {
+//       await bookingsCollection.updateOne(
+//         { _id: new ObjectId(bookingId), paymentStatus: "unpaid" },
+//         {
+//           $set: {
+//             paymentStatus: "paid",
+//             paidAt: new Date(),
+//             stripeSessionId: session.id,
+//           },
+//         }
+//       );
+//     }
 
-    // 3. Booking-এর তথ্য database থেকে আনা
-    let booking = null;
+//     // 3. Booking-এর তথ্য database থেকে আনা
+//     let booking = null;
 
-    if (bookingId && ObjectId.isValid(bookingId)) {
-      booking = await bookingsCollection.findOne({
-        _id: new ObjectId(bookingId),
-      });
-    }
+//     if (bookingId && ObjectId.isValid(bookingId)) {
+//       booking = await bookingsCollection.findOne({
+//         _id: new ObjectId(bookingId),
+//       });
+//     }
 
-    // 4. Client-এ শুধু দরকারি তথ্য পাঠানো
-    res.send({
-      success: true,
-      paid: isPaid,
-      amount: session.amount_total / 100,
-      email: session.customer_email,
-      sessionId: session.id,
-      booking: booking
-        ? {
-            _id: booking._id.toString(),
-            equipmentName: booking.equipmentName,
-            startDate: booking.startDate,
-            endDate: booking.endDate,
-            rentalDays: booking.rentalDays,
-            quantity: booking.quantity,
-            totalAmount: booking.totalAmount,
-            paymentStatus: booking.paymentStatus,
-            paidAt: booking.paidAt,
-          }
-        : null,
-    });
-  } catch (error) {
-    console.log(error);
-    res.status(500).send({ success: false, message: error.message });
-  }
-});
+//     // 4. Client-এ শুধু দরকারি তথ্য পাঠানো
+//     res.send({
+//       success: true,
+//       paid: isPaid,
+//       amount: session.amount_total / 100,
+//       email: session.customer_email,
+//       sessionId: session.id,
+//       booking: booking
+//         ? {
+//             _id: booking._id.toString(),
+//             equipmentName: booking.equipmentName,
+//             startDate: booking.startDate,
+//             endDate: booking.endDate,
+//             rentalDays: booking.rentalDays,
+//             quantity: booking.quantity,
+//             totalAmount: booking.totalAmount,
+//             paymentStatus: booking.paymentStatus,
+//             paidAt: booking.paidAt,
+//           }
+//         : null,
+//     });
+//   } catch (error) {
+//     console.log(error);
+//     res.status(500).send({ success: false, message: error.message });
+//   }
+// });
 
 // favorites related apis:
 app.post("/favorites", async (req, res) => {
