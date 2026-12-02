@@ -32,6 +32,9 @@ const usersCollection = database.collection("user");
 const equipmentsCollection = database.collection("equipments");
 const bookingsCollection = database.collection("bookings");
 const favoritesCollection = database.collection("favorites");
+const paymentsCollection = database.collection("payments");
+
+await paymentsCollection.createIndex({ stripeSessionId: 1 }, { unique: true });
 
 app.get("/", async (req, res) => {
   res.send({ msg: "The equipment is fine!" });
@@ -146,6 +149,30 @@ app.get("/equipments", async (req, res) => {
 
   // console.log(result, 'all equepments')
 });
+// equipment delete api:
+app.delete("/equipments/:id", async (req, res) => {
+  const id = req.params.id;
+  const query = { _id: new ObjectId(id) };
+  const result = await equipmentsCollection.deleteOne(query);
+  res.send(result);
+});
+// equipment update api:
+app.patch("/equipments/:id", async (req, res) => {
+  const id = req.params.id;
+  const updatedData = req.body;
+  const result = await equipmentsCollection.updateOne(
+    { _id: new ObjectId(id) },
+    {
+      $set: {
+        ...updatedData,
+        price: Number(updatedData.price),
+        quantity: Number(updatedData.quantity),
+      },
+    },
+  );
+  res.send(result);
+});
+
 app.get("/featured-equipments", async (req, res) => {
   const result = await equipmentsCollection
     .find()
@@ -166,18 +193,7 @@ app.get("/equipments/:id", async (req, res) => {
   res.send(result);
 });
 
-// bookings related apis:
-// app.post("/bookings", async (req, res) => {
-//   const bookingData = req.body;
-//   const result = await bookingsCollection.insertOne({
-//     ...bookingData,
-//     bookingStatus: "pending",
-//     paymentStatus: "unpaid",
-//     createdAt: new Date(),
-//   });
-//   console.log(result, "the booking data is");
-//   res.send(result);
-// });
+// bookings related apis
 
 app.post("/bookings", async (req, res) => {
   const {
@@ -193,148 +209,207 @@ app.post("/bookings", async (req, res) => {
     specialInstructions,
   } = req.body;
 
-  // 1. Required field validation
-  if (
-    !equipmentId ||
-    !customerId ||
-    !startDate ||
-    !endDate ||
-    !quantity ||
-    !contactPhone ||
-    !deliveryAddress
-  ) {
-    return res.status(400).send({
-      success: false,
-      message: "Please provide all required information",
+  let session;
+  let result;
+
+  try {
+    // 1. Required field validation
+    if (
+      !equipmentId ||
+      !customerId ||
+      !startDate ||
+      !endDate ||
+      quantity === undefined ||
+      quantity === null ||
+      quantity === "" ||
+      !contactPhone ||
+      !deliveryAddress
+    ) {
+      return res.status(400).send({
+        success: false,
+        message: "Please provide all required information",
+      });
+    }
+
+    // 2. Validate equipment ID
+    if (!ObjectId.isValid(equipmentId)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid equipment ID",
+      });
+    }
+
+    const equipmentObjectId = new ObjectId(equipmentId);
+
+    // 3. Find equipment
+    const equipment = await equipmentsCollection.findOne({
+      _id: equipmentObjectId,
     });
-  }
 
-  // 2. Validate equipment ID
-  if (!ObjectId.isValid(equipmentId)) {
-    return res.status(400).send({
-      success: false,
-      message: "Invalid equipment ID",
+    if (!equipment) {
+      return res.status(404).send({
+        success: false,
+        message: "Equipment not found",
+      });
+    }
+
+    // 4. Validate quantity
+    const requestedQuantity = Number(quantity);
+
+    if (
+      !Number.isInteger(requestedQuantity) ||
+      requestedQuantity < 1 ||
+      requestedQuantity > 100 ||
+      requestedQuantity > equipment.quantity
+    ) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid equipment quantity",
+      });
+    }
+
+    // 5. Validate dates
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+
+    if (!datePattern.test(startDate) || !datePattern.test(endDate)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid date format",
+      });
+    }
+
+    const start = new Date(`${startDate}T00:00:00Z`);
+    const end = new Date(`${endDate}T00:00:00Z`);
+
+    if (
+      Number.isNaN(start.getTime()) ||
+      Number.isNaN(end.getTime()) ||
+      end <= start
+    ) {
+      return res.status(400).send({
+        success: false,
+        message: "Please select valid dates",
+      });
+    }
+
+    // 6. Calculate rental days
+    const rentalDays = Math.round(
+      (end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24),
+    );
+
+    // 7. Calculate price
+    const periodDays = {
+      daily: 1,
+      weekly: 7,
+      monthly: 30,
+    };
+
+    const rentalPeriod = periodDays[equipment.rentalType];
+
+    if (!rentalPeriod) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid rental type",
+      });
+    }
+
+    const pricePerDay = Number(equipment.price) / rentalPeriod;
+
+    const totalAmount = Number(
+      (pricePerDay * rentalDays * requestedQuantity).toFixed(2),
+    );
+
+    if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid booking amount",
+      });
+    }
+
+    // 8. Create booking object
+    const bookingData = {
+      equipmentId: equipment._id.toString(),
+      equipmentName: equipment.name,
+      ownerId: equipment.ownerId,
+
+      customerId,
+      customerName,
+      customerEmail,
+
+      startDate,
+      endDate,
+      rentalDays,
+      quantity: requestedQuantity,
+
+      price: Number(equipment.price),
+      rentalType: equipment.rentalType,
+      totalAmount,
+
+      contactPhone,
+      deliveryAddress,
+      specialInstructions: specialInstructions || "",
+
+      bookingStatus: "pending",
+      paymentStatus: "unpaid",
+      createdAt: new Date(),
+    };
+
+    // 9. Start transaction
+    session = client.startSession();
+
+    await session.withTransaction(async () => {
+      // Check stock and decrease quantity
+      const stockUpdate = await equipmentsCollection.updateOne(
+        {
+          _id: equipmentObjectId,
+          quantity: { $gte: requestedQuantity },
+        },
+        {
+          $inc: {
+            quantity: -requestedQuantity,
+          },
+        },
+        { session },
+      );
+
+      if (stockUpdate.modifiedCount === 0) {
+        throw new Error("INSUFFICIENT_STOCK");
+      }
+
+      // Insert booking
+      result = await bookingsCollection.insertOne(bookingData, {
+        session,
+      });
+
+      return result;
     });
-  }
 
-  // 3. Find equipment
-  const equipment = await equipmentsCollection.findOne({
-    _id: new ObjectId(equipmentId),
-  });
-
-  if (!equipment) {
-    return res.status(404).send({
-      success: false,
-      message: "Equipment not found",
+    // 10. Send response
+    res.status(201).send({
+      success: true,
+      insertedId: result.insertedId,
     });
-  }
+  } catch (error) {
+    console.error("Booking error:", error);
 
-  // 5. Validate quantity
-  const requestedQuantity = Number(quantity);
+    if (error.message === "INSUFFICIENT_STOCK") {
+      return res.status(400).send({
+        success: false,
+        message: "Not enough equipment available",
+      });
+    }
 
-  if (
-    !Number.isInteger(requestedQuantity) ||
-    requestedQuantity < 1 ||
-    requestedQuantity > equipment.quantity
-  ) {
-    return res.status(400).send({
+    res.status(500).send({
       success: false,
-      message: "Invalid equipment quantity",
+      message: "Failed to create booking",
     });
+  } finally {
+    if (session) {
+      await session.endSession();
+    }
   }
-
-  // 6. Validate dates
-  const datePattern = /^\d{4}-\d{2}-\d{2}$/;
-
-  if (!datePattern.test(startDate) || !datePattern.test(endDate)) {
-    return res.status(400).send({
-      success: false,
-      message: "Invalid date format",
-    });
-  }
-
-  const start = new Date(`${startDate}T00:00:00Z`);
-  const end = new Date(`${endDate}T00:00:00Z`);
-
-  if (
-    Number.isNaN(start.getTime()) ||
-    Number.isNaN(end.getTime()) ||
-    end <= start
-  ) {
-    return res.status(400).send({
-      success: false,
-      message: "Please select valid dates",
-    });
-  }
-
-  // 7. Calculate rental days
-  const rentalDays = Math.round(
-    (end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24),
-  );
-
-  // 8. এক পিরিয়ডে কত দিন, তারপর ১ দিনের দাম
-  const periodDays =
-    equipment.rentalType === "daily"
-      ? 1
-      : equipment.rentalType === "weekly"
-        ? 7
-        : equipment.rentalType === "monthly"
-          ? 30
-          : 0;
-
-  if (!periodDays) {
-    return res.status(400).send({
-      success: false,
-      message: "Invalid rental type",
-    });
-  }
-
-  const pricePerDay = Number(equipment.price) / periodDays;
-
-  // 9. Total = ১ দিনের দাম × দিন × quantity, গোল শুধু শেষে
-  const totalAmount = Number(
-    (pricePerDay * rentalDays * requestedQuantity).toFixed(2),
-  );
-  if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
-    return res.status(400).send({
-      success: false,
-      message: "Invalid booking amount",
-    });
-  }
-
-  // 10. Create booking object
-  const bookingData = {
-    equipmentId: equipment._id.toString(),
-    equipmentName: equipment.name,
-    ownerId: equipment.ownerId,
-
-    customerId,
-    customerName,
-    customerEmail,
-
-    startDate,
-    endDate,
-    rentalDays,
-    quantity: requestedQuantity,
-
-    price: Number(equipment.price),
-    rentalType: equipment.rentalType,
-    totalAmount,
-
-    contactPhone,
-    deliveryAddress,
-    specialInstructions: specialInstructions || "",
-
-    bookingStatus: "pending",
-    paymentStatus: "unpaid",
-    createdAt: new Date(),
-  };
-
-  // 11. Save to MongoDB
-  const result = await bookingsCollection.insertOne(bookingData);
-
-  res.send(result);
 });
+
 app.get("/bookings", async (req, res) => {
   const query = {};
   if (req.query.customerId) {
@@ -355,175 +430,139 @@ app.get("/bookings/:id", async (req, res) => {
     booking,
   }); // object
 });
-// webhook pathc api:
-app.patch("/bookings/:id/payment", async (req, res) => {
+
+// payments related api:
+app.post("/payments/verify", async (req, res) => {
   try {
-    // 1. গোপন চাবি মেলানো (যেন যে কেউ এই API কল করে paid করতে না পারে)
-    const secret = req.headers["x-internal-secret"];
-    if (!process.env.INTERNAL_API_SECRET || secret !== process.env.INTERNAL_API_SECRET) {
-      return res.status(401).send({ success: false, message: "Unauthorized" });
+    const { sessionId } = req.body;
+
+    if (!sessionId) {
+      return res.status(400).send({
+        success: false,
+        message: "Session ID is required",
+      });
     }
 
-    const { id } = req.params;
+    // 1. Retrieve actual Stripe Checkout Session
+    const checkoutSession = await stripe.checkout.sessions.retrieve(sessionId);
 
-    if (!ObjectId.isValid(id)) {
-      return res
-        .status(400)
-        .send({ success: false, message: "Invalid booking ID" });
+    // 2. Check payment status
+    if (checkoutSession.payment_status !== "paid") {
+      return res.status(400).send({
+        success: false,
+        message: "Payment is not completed",
+      });
     }
 
-    const { paymentIntentId } = req.body;
+    // 3. Get booking information from Stripe metadata
+    const { bookingId, customerId } = checkoutSession.metadata || {};
 
-    // 2. unpaid থাকলেই paid করো (দুইবার আপডেট হবে না)
-    const result = await bookingsCollection.updateOne(
-      { _id: new ObjectId(id), paymentStatus: { $ne: "paid" } },
+    if (!bookingId || !customerId || !ObjectId.isValid(bookingId)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid booking information",
+      });
+    }
+
+    // 4. Find booking
+    const booking = await bookingsCollection.findOne({
+      _id: new ObjectId(bookingId),
+    });
+
+    if (!booking) {
+      return res.status(404).send({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    // 5. Verify customer and booking information
+    if (
+      booking.customerId !== customerId ||
+      checkoutSession.client_reference_id !== bookingId ||
+      checkoutSession.mode !== "payment"
+    ) {
+      return res.status(400).send({
+        success: false,
+        message: "Booking verification failed",
+      });
+    }
+
+    // 6. Verify amount and currency
+    const expectedAmount = Math.round(booking.totalAmount * 100);
+
+    if (
+      checkoutSession.amount_total !== expectedAmount ||
+      checkoutSession.currency !== "usd"
+    ) {
+      return res.status(400).send({
+        success: false,
+        message: "Payment amount verification failed",
+      });
+    }
+
+    // 7. Prevent duplicate payment
+    const existingPayment = await paymentsCollection.findOne({
+      stripeSessionId: sessionId,
+    });
+
+    if (existingPayment) {
+      return res.send({
+        success: true,
+        message: "Payment already verified",
+      });
+    }
+
+    if (booking.paymentStatus === "paid") {
+      return res.status(400).send({
+        success: false,
+        message: "Booking is already paid",
+      });
+    }
+
+    // 8. Update booking
+    await bookingsCollection.updateOne(
+      {
+        _id: new ObjectId(bookingId),
+        paymentStatus: "unpaid",
+      },
       {
         $set: {
           paymentStatus: "paid",
-          paymentIntentId: paymentIntentId || "",
           paidAt: new Date(),
+          stripeSessionId: sessionId,
         },
       },
     );
 
-    res.send({ success: true, modifiedCount: result.modifiedCount });
+    // 9. Save payment record
+    await paymentsCollection.insertOne({
+      bookingId: bookingId,
+      customerId: booking.customerId,
+      ownerId: booking.ownerId,
+      equipmentId: booking.equipmentId,
+      stripeSessionId: sessionId,
+      paymentIntentId: checkoutSession.payment_intent,
+      amount: checkoutSession.amount_total / 100,
+      currency: checkoutSession.currency,
+      paymentStatus: "paid",
+      paymentMethod: "card",
+      createdAt: new Date(),
+    });
+
+    return res.send({
+      success: true,
+      message: "Payment verified successfully",
+    });
   } catch (error) {
-    console.error("Payment update error:", error);
-    res.status(500).send({ success: false, message: "Something went wrong" });
+    console.error("Payment verification error:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Payment verification failed",
+    });
   }
 });
-
-// payment related apis:
-// app.post("/create-checkout-session", async (req, res) => {
-//   try {
-//     const { bookingId } = req.body;
-
-//     // 1. bookingId ঠিক আছে কিনা দেখা
-//     if (!bookingId || !ObjectId.isValid(bookingId)) {
-//       return res.status(400).send({
-//         success: false,
-//         message: "Invalid booking ID",
-//       });
-//     }
-
-//     // 2. Database থেকে booking খুঁজে বের করা
-//     const booking = await bookingsCollection.findOne({
-//       _id: new ObjectId(bookingId),
-//     });
-
-//     if (!booking) {
-//       return res.status(404).send({
-//         success: false,
-//         message: "Booking not found",
-//       });
-//     }
-
-//     // 3. আগেই পেমেন্ট হয়ে গেলে আবার নেওয়া যাবে না
-//     if (booking.paymentStatus === "paid") {
-//       return res.status(400).send({
-//         success: false,
-//         message: "This booking is already paid",
-//       });
-//     }
-
-//     // 4. Stripe-এ checkout session বানানো
-//     const session = await stripe.checkout.sessions.create({
-//       mode: "payment",
-//       line_items: [
-//         {
-//           price_data: {
-//             currency: "usd",
-//             product_data: {
-//               name: booking.equipmentName,
-//               description: `${booking.startDate} to ${booking.endDate} (${booking.rentalDays} days) x ${booking.quantity} item`,
-//             },
-//             // Stripe সেন্টে হিসাব করে, তাই ১০০ দিয়ে গুণ
-//             unit_amount: Math.round(booking.totalAmount * 100),
-//           },
-//           quantity: 1,
-//         },
-//       ],
-//       customer_email: booking.customerEmail,
-//       metadata: {
-//         bookingId: booking._id.toString(),
-//       },
-//       success_url: `${process.env.CLIENT_URL}/payments/success?session_id={CHECKOUT_SESSION_ID}`,
-//       cancel_url: `${process.env.CLIENT_URL}/dashboard/customer/my-rentals`,
-//     });
-
-//     // 5. Stripe-এর পেমেন্ট পেজের লিংক পাঠানো
-//     res.send({ success: true, url: session.url });
-//   } catch (error) {
-//     console.log(error);
-//     res.status(500).send({ success: false, message: error.message });
-//   }
-// });
-// app.get("/verify-payment", async (req, res) => {
-//   try {
-//     const { session_id } = req.query;
-
-//     if (!session_id) {
-//       return res.status(400).send({
-//         success: false,
-//         message: "Session ID is required",
-//       });
-//     }
-
-//     // 1. Stripe থেকে session-এর তথ্য আনা
-//     const session = await stripe.checkout.sessions.retrieve(session_id);
-
-//     const isPaid = session.payment_status === "paid";
-//     const bookingId = session.metadata?.bookingId;
-
-//     // 2. পেমেন্ট হয়ে থাকলে booking "paid" করা
-//     if (isPaid && bookingId && ObjectId.isValid(bookingId)) {
-//       await bookingsCollection.updateOne(
-//         { _id: new ObjectId(bookingId), paymentStatus: "unpaid" },
-//         {
-//           $set: {
-//             paymentStatus: "paid",
-//             paidAt: new Date(),
-//             stripeSessionId: session.id,
-//           },
-//         }
-//       );
-//     }
-
-//     // 3. Booking-এর তথ্য database থেকে আনা
-//     let booking = null;
-
-//     if (bookingId && ObjectId.isValid(bookingId)) {
-//       booking = await bookingsCollection.findOne({
-//         _id: new ObjectId(bookingId),
-//       });
-//     }
-
-//     // 4. Client-এ শুধু দরকারি তথ্য পাঠানো
-//     res.send({
-//       success: true,
-//       paid: isPaid,
-//       amount: session.amount_total / 100,
-//       email: session.customer_email,
-//       sessionId: session.id,
-//       booking: booking
-//         ? {
-//             _id: booking._id.toString(),
-//             equipmentName: booking.equipmentName,
-//             startDate: booking.startDate,
-//             endDate: booking.endDate,
-//             rentalDays: booking.rentalDays,
-//             quantity: booking.quantity,
-//             totalAmount: booking.totalAmount,
-//             paymentStatus: booking.paymentStatus,
-//             paidAt: booking.paidAt,
-//           }
-//         : null,
-//     });
-//   } catch (error) {
-//     console.log(error);
-//     res.status(500).send({ success: false, message: error.message });
-//   }
-// });
 
 // favorites related apis:
 app.post("/favorites", async (req, res) => {
