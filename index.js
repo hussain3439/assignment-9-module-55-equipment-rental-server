@@ -162,17 +162,39 @@ app.patch("/equipments/:id", async (req, res) => {
   const updatedData = req.body;
   const result = await equipmentsCollection.updateOne(
     { _id: new ObjectId(id) },
-    {
-      $set: {
-        ...updatedData,
-        price: Number(updatedData.price),
-        quantity: Number(updatedData.quantity),
-      },
-    },
+    { $set: updatedData },
   );
   res.send(result);
 });
 
+// admin action apis
+// Approve / Reject
+app.patch("/equipments/:id/status", async (req, res) => {
+  const { status } = req.body;
+
+  if (!["pending", "approved", "rejected"].includes(status)) {
+    // er baire status hobe na
+    return res.status(400).send({ success: false, message: "Invalid status" });
+  }
+
+  const result = await equipmentsCollection.updateOne(
+    { _id: new ObjectId(req.params.id) },
+    { $set: { status } },
+  );
+
+  res.send({ success: result.matchedCount > 0 });
+});
+
+//admin Delete
+app.delete("/equipments/:id/admin", async (req, res) => {
+  const id = req.params.id;
+  const query = { _id: new ObjectId(id) };
+  const result = await equipmentsCollection.deleteOne(query);
+
+  res.send({ success: result.deletedCount > 0 });
+});
+
+// featured related api:
 app.get("/featured-equipments", async (req, res) => {
   const result = await equipmentsCollection
     .find()
@@ -181,6 +203,7 @@ app.get("/featured-equipments", async (req, res) => {
     .toArray();
   res.send(result);
 });
+// category related api
 app.get("/category-equipments", async (req, res) => {
   const result = await equipmentsCollection.distinct("category");
   res.send(result);
@@ -415,11 +438,39 @@ app.get("/bookings", async (req, res) => {
   if (req.query.customerId) {
     query.customerId = req.query.customerId;
   }
+  if (req.query.ownerId) {
+    query.ownerId = req.query.ownerId;
+  }
+  // Pagination
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = 5;
+  const skip = (page - 1) * limit;
+
+  // Total bookings count
+  const totalBookings = await bookingsCollection.countDocuments(query);
+
+  // total customer customer
+  const totalCustomers = (
+    await bookingsCollection.distinct("customerId", query)
+  ).length;
+  // Calculate total pages
+  const totalPages = Math.ceil(totalBookings / limit);
+
   const result = await bookingsCollection
     .find(query)
     .sort({ createdAt: -1 })
+    .skip(skip)
+    .limit(limit)
     .toArray();
-  res.send(result);
+
+  res.send({
+    success: true,
+    bookings: result,
+    currentPage: page,
+    totalPages,
+    totalBookings,
+    totalCustomers,
+  });
 });
 app.get("/bookings/:id", async (req, res) => {
   const { id } = req.params;
