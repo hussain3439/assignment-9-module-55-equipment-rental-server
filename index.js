@@ -149,12 +149,12 @@ app.get("/equipments", async (req, res) => {
 
   // console.log(result, 'all equepments')
 });
-// equipment delete api:
+// equipment delete api: reuse for admin can deleted:
 app.delete("/equipments/:id", async (req, res) => {
   const id = req.params.id;
   const query = { _id: new ObjectId(id) };
   const result = await equipmentsCollection.deleteOne(query);
-  res.send(result);
+  res.send({ success: result.deletedCount > 0 });
 });
 // equipment update api:
 app.patch("/equipments/:id", async (req, res) => {
@@ -185,15 +185,6 @@ app.patch("/equipments/:id/status", async (req, res) => {
   res.send({ success: result.matchedCount > 0 });
 });
 
-//admin Delete
-app.delete("/equipments/:id/admin", async (req, res) => {
-  const id = req.params.id;
-  const query = { _id: new ObjectId(id) };
-  const result = await equipmentsCollection.deleteOne(query);
-
-  res.send({ success: result.deletedCount > 0 });
-});
-
 // featured related api:
 app.get("/featured-equipments", async (req, res) => {
   const result = await equipmentsCollection
@@ -217,13 +208,13 @@ app.get("/equipments/:id", async (req, res) => {
 });
 
 // bookings related apis
-
 app.post("/bookings", async (req, res) => {
   const {
     equipmentId,
     customerId,
     customerName,
     customerEmail,
+
     startDate,
     endDate,
     quantity,
@@ -350,10 +341,17 @@ app.post("/bookings", async (req, res) => {
     }
 
     // 8. Create booking object
+    // equipment-এর ownerEmail দিয়ে owner-কে খোঁজা
+    const owner = await usersCollection.findOne({
+      email: equipment.ownerEmail,
+    });
     const bookingData = {
       equipmentId: equipment._id.toString(),
       equipmentName: equipment.name,
+
       ownerId: equipment.ownerId,
+      ownerName: owner?.name,
+      ownerEmail: equipment.ownerEmail,
 
       customerId,
       customerName,
@@ -669,6 +667,54 @@ app.delete("/favorites/:id", async (req, res) => {
   res.send(result);
 });
 
+// admin related apis:
+app.get("/admin/rentals", async (req, res) => {
+  const page = Number(req.query.page) || 1;
+  const limit = 5; 
+
+  const totalBookings = await bookingsCollection.countDocuments();
+
+  const bookings = await bookingsCollection
+    .find()
+    .sort({ createdAt: -1 })
+    .skip((page - 1) * limit)
+    .limit(limit)
+    .toArray();
+
+  res.send({
+    bookings,
+    totalBookings,
+    currentPage: page,
+    totalPages: Math.ceil(totalBookings / limit),
+  });
+});
+
+app.patch("/admin/rentals/:id", async (req, res) => {
+  const { status } = req.body;
+  const query = { _id: new ObjectId(req.params.id) };
+
+  // 1. ei 3 tar baire status neya hobe na
+  if (!["confirmed", "completed", "cancelled"].includes(status)) {
+    return res.status(400).send({ success: false, message: "Invalid status" });
+  }
+
+  // 2. booking status changes
+  const result = await bookingsCollection.updateOne(query, {
+    $set: { bookingStatus: status },
+  });
+
+  // 3 cancel ba complete hole stock ferot deya
+  if (result.modifiedCount > 0 && status !== "confirmed") {
+    const booking = await bookingsCollection.findOne(query);
+
+    await equipmentsCollection.updateOne(
+      { _id: new ObjectId(booking.equipmentId) },
+      { $inc: { quantity: booking.quantity } },
+    );
+  }
+
+  res.send({ success: result.modifiedCount > 0 });
+});
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
 });
