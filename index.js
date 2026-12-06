@@ -29,6 +29,7 @@ const connectClient = await connectToMongoDB();
 const database = connectClient.db("equipmentDB");
 
 const usersCollection = database.collection("user");
+const sessionsCollection = database.collection("session");
 const equipmentsCollection = database.collection("equipments");
 const bookingsCollection = database.collection("bookings");
 const favoritesCollection = database.collection("favorites");
@@ -36,19 +37,88 @@ const paymentsCollection = database.collection("payments");
 
 await paymentsCollection.createIndex({ stripeSessionId: 1 }, { unique: true });
 
+// verifyToken:
+const verifyToken = async (req, res, next) => {
+  // console.log('the token is.....', req.url, req.headers)
+
+  // 1: authorization e header right ki na,
+  const authHeader = req.headers.authorization;
+  if (!authHeader) {
+    res.status(401).send({ message: "Unauthorized" });
+    return;
+  }
+  // 2: token ache ki na,
+  const token = authHeader.split(" ")[1];
+  if (!token) {
+    res.status(401).send({ message: "Unauthorized" });
+    return;
+  }
+  // 3: token ta session er sathe match kore ki na,
+  const query = { token };
+  const session = await sessionsCollection.findOne(query);
+  if (!session) {
+    res.status(401).send({ message: "Unauthorized" });
+    return;
+  }
+
+  // 4: userId session id er sathe match ki na,
+  const userId = session.userId;
+  const userQuery = { _id: new ObjectId(userId) };
+  const user = await usersCollection.findOne(userQuery);
+  if (!user) {
+    res.status(401).send({ message: "Unauthorized" });
+    return;
+  }
+
+  console.log(user, "the token is...");
+  req.user = user;
+  next();
+};
+// verify customer:
+const verifyCustomer = async (req, res, next) => {
+  if (req.user.role !== "customer") {
+    res.status(403).send({ message: "Forbidden" });
+    return;
+  }
+  next();
+};
+// verify owner:
+const verifyOwner = (req, res, next) => {
+  if (req.user.role !== "owner") {
+    res.status(403).send({ message: "Forbidden" });
+    return;
+  }
+  next();
+};
+// verify admin:
+const verifyAdmin = async(req, res, next) => {
+  if(req.user.role !== 'admin'){
+    res.status(403).send({message: 'Forbidden'});
+    return
+  }
+  next()
+}
+// verify owner or admin:
+const verifyOwnerOrAdmin = (req, res, next) => {
+  if (!["owner", "admin"].includes(req.user.role)) {
+    return res.status(403).send({ message: "Forbidden" });
+  }
+  next();
+};
+
 app.get("/", async (req, res) => {
   res.send({ msg: "The equipment is fine!" });
 });
 
-// users related apis:
+// users related apis::::::::::::::::::::::::::::::::::::::
 app.get("/users", async (req, res) => {
   const result = await usersCollection.find({}).toArray();
   res.send(result);
   // console.log(result, "The all users is...");
 });
 
-// equipments related apis:
-app.post("/equipments", async (req, res) => {
+// equipments related apis::::::::::::::::::::::::::::::::::
+app.post("/equipments",verifyToken,verifyOwner, async (req, res) => {
   const data = {
     ...req.body,
     dateEquipment: new Date().toISOString(),
@@ -57,7 +127,7 @@ app.post("/equipments", async (req, res) => {
   res.send(result);
   //   console.log(result, "the post equipment is...");
 });
-app.get("/equipments/owner/:email", async (req, res) => {
+app.get("/equipments/owner/:email",verifyToken, verifyOwnerOrAdmin, async (req, res) => {
   const email = req.params.email;
   const query = { ownerEmail: email };
   const result = await equipmentsCollection
@@ -150,14 +220,20 @@ app.get("/equipments", async (req, res) => {
   // console.log(result, 'all equepments')
 });
 // equipment delete api: reuse for admin can deleted:
-app.delete("/equipments/:id", async (req, res) => {
+
+app.delete("/equipments/:id",verifyToken,verifyOwnerOrAdmin, async (req, res) => {
   const id = req.params.id;
   const query = { _id: new ObjectId(id) };
+
+  // owner tar nijer create kora equipment delete korte parbe
+   if (req.user.role === "owner") {
+      query.ownerId = req.user._id.toString();
+    }
   const result = await equipmentsCollection.deleteOne(query);
   res.send({ success: result.deletedCount > 0 });
 });
 // equipment update api:
-app.patch("/equipments/:id", async (req, res) => {
+app.patch("/equipments/:id",verifyToken, verifyOwnerOrAdmin, async (req, res) => {
   const id = req.params.id;
   const updatedData = req.body;
   const result = await equipmentsCollection.updateOne(
@@ -167,25 +243,7 @@ app.patch("/equipments/:id", async (req, res) => {
   res.send(result);
 });
 
-// admin action apis
-// Approve / Reject
-app.patch("/equipments/:id/status", async (req, res) => {
-  const { status } = req.body;
-
-  if (!["pending", "approved", "rejected"].includes(status)) {
-    // er baire status hobe na
-    return res.status(400).send({ success: false, message: "Invalid status" });
-  }
-
-  const result = await equipmentsCollection.updateOne(
-    { _id: new ObjectId(req.params.id) },
-    { $set: { status } },
-  );
-
-  res.send({ success: result.matchedCount > 0 });
-});
-
-// featured related api:
+// featured related api::::::::::::::::::::::::::::::::::::
 app.get("/featured-equipments", async (req, res) => {
   const result = await equipmentsCollection
     .find()
@@ -194,12 +252,12 @@ app.get("/featured-equipments", async (req, res) => {
     .toArray();
   res.send(result);
 });
-// category related api
+// category related api::::::::::::::::::::::::::::::::::::
 app.get("/category-equipments", async (req, res) => {
   const result = await equipmentsCollection.distinct("category");
   res.send(result);
 });
-app.get("/equipments/:id", async (req, res) => {
+app.get("/equipments/:id",verifyToken, async (req, res) => {
   const id = req.params.id;
   const query = { _id: new ObjectId(id) };
   const result = await equipmentsCollection.findOne(query);
@@ -207,8 +265,8 @@ app.get("/equipments/:id", async (req, res) => {
   res.send(result);
 });
 
-// bookings related apis
-app.post("/bookings", async (req, res) => {
+// bookings related apis:::::::::::::::::::::::::::::::::::
+app.post("/bookings", verifyToken, verifyCustomer, async (req, res) => {
   const {
     equipmentId,
     customerId,
@@ -431,12 +489,25 @@ app.post("/bookings", async (req, res) => {
   }
 });
 
-app.get("/bookings", async (req, res) => {
+app.get("/bookings", verifyToken, async (req, res) => {
   const query = {};
   if (req.query.customerId) {
+    if (
+      req.query.customerId !== req.user._id.toString() &&
+      req.user.role !== "admin"
+    )
+      return res.status(403).send({ success: false, message: "Forbidden" });
+
     query.customerId = req.query.customerId;
   }
   if (req.query.ownerId) {
+    // query-র ownerId, token-এর user-এর id-র সাথে মিলছে কিনা
+    if (
+      req.query.ownerId !== req.user._id.toString() &&
+      req.user.role !== "admin"
+    )
+      return res.status(403).send({ message: "Forbidden" });
+
     query.ownerId = req.query.ownerId;
   }
   // Pagination
@@ -480,7 +551,7 @@ app.get("/bookings/:id", async (req, res) => {
   }); // object
 });
 
-// payments related api:
+// payments related api::::::::::::::::::::::::::::::::::::
 app.post("/payments/verify", async (req, res) => {
   try {
     const { sessionId } = req.body;
@@ -613,7 +684,7 @@ app.post("/payments/verify", async (req, res) => {
   }
 });
 
-// favorites related apis:
+// favorites related apis:::::::::::::::::::::::::::::::::::
 app.post("/favorites", async (req, res) => {
   const data = req.body;
   // Check already favorite
@@ -667,10 +738,26 @@ app.delete("/favorites/:id", async (req, res) => {
   res.send(result);
 });
 
+// admin related all apis: Approve / Reject :::::::::::::::::admin:::::::::::::::::
+app.patch("/equipments/:id/status",verifyToken,verifyAdmin, async (req, res) => {
+  const { status } = req.body;
+
+  if (!["pending", "approved", "rejected"].includes(status)) {
+    // er baire status hobe na
+    return res.status(400).send({ success: false, message: "Invalid status" });
+  }
+
+  const result = await equipmentsCollection.updateOne(
+    { _id: new ObjectId(req.params.id) },
+    { $set: { status } },
+  );
+
+  res.send({ success: result.matchedCount > 0 });
+});
 // admin related apis:
-app.get("/admin/rentals", async (req, res) => {
+app.get("/admin/rentals",verifyToken, verifyAdmin,  async (req, res) => {
   const page = Number(req.query.page) || 1;
-  const limit = 5; 
+  const limit = 5;
 
   const totalBookings = await bookingsCollection.countDocuments();
 
@@ -689,7 +776,7 @@ app.get("/admin/rentals", async (req, res) => {
   });
 });
 
-app.patch("/admin/rentals/:id", async (req, res) => {
+app.patch("/admin/rentals/:id",verifyToken, verifyAdmin, async (req, res) => {
   const { status } = req.body;
   const query = { _id: new ObjectId(req.params.id) };
 
@@ -714,6 +801,21 @@ app.patch("/admin/rentals/:id", async (req, res) => {
   }
 
   res.send({ success: result.modifiedCount > 0 });
+});
+
+// user role base with betterauth additionalFields:
+app.patch("/users/:id/role",verifyToken,verifyAdmin, async (req, res) => {
+  // role egulor baire hobe na:
+  if (!["customer", "owner", "admin"].includes(req.body.role)) {
+    return res.status(400).send({ message: "Invalid role" });
+  }
+  const id = req.params.id;
+  const query = { _id: new ObjectId(id) };
+  const updatedDoc = {
+    $set: { role: req.body.role },
+  };
+  const result = await usersCollection.updateOne(query, updatedDoc);
+  res.send(result);
 });
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
