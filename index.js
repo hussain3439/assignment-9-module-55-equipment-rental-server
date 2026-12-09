@@ -128,7 +128,11 @@ app.post("/equipments", verifyToken, verifyOwner, async (req, res) => {
   res.send(result);
   //   console.log(result, "the post equipment is...");
 });
-app.get("/equipments/owner/:email",verifyToken,verifyOwnerOrAdmin,async (req, res) => {
+app.get(
+  "/equipments/owner/:email",
+  verifyToken,
+  verifyOwnerOrAdmin,
+  async (req, res) => {
     const email = req.params.email;
     const query = { ownerEmail: email };
 
@@ -144,7 +148,7 @@ app.get("/equipments/owner/:email",verifyToken,verifyOwnerOrAdmin,async (req, re
   },
 );
 app.get("/equipments", async (req, res) => {
-  const query = {status: "approved"};
+  const query = { status: "approved" };
 
   if (req.query) {
     if (req.query.name) {
@@ -277,7 +281,11 @@ app.delete(
   },
 );
 // equipment update api:
-app.patch("/equipments/:id",verifyToken,verifyOwnerOrAdmin,async (req, res) => {
+app.patch(
+  "/equipments/:id",
+  verifyToken,
+  verifyOwnerOrAdmin,
+  async (req, res) => {
     const id = req.params.id;
     const updatedData = req.body;
     const result = await equipmentsCollection.updateOne(
@@ -291,7 +299,7 @@ app.patch("/equipments/:id",verifyToken,verifyOwnerOrAdmin,async (req, res) => {
 // featured related api::::::::::::::::::::::::::::::::::::
 app.get("/featured-equipments", async (req, res) => {
   const result = await equipmentsCollection
-    .find({status: "approved" })
+    .find({ status: "approved" })
     .sort({ dateEquipment: -1 })
     .limit(6)
     .toArray();
@@ -601,7 +609,6 @@ app.get("/bookings/:id", verifyToken, async (req, res) => {
     return res.status(403).send({ success: false, message: "Forbidden" });
   }
 
-  
   res.send({
     success: true,
     booking,
@@ -885,75 +892,78 @@ app.patch("/users/:id/role", verifyToken, verifyAdmin, async (req, res) => {
 // :::::::::::::::::::::admin analytics::::::::::::::::::::://
 // Admin Analytics
 // Admin Analytics
-app.get("/admin/analytics",verifyToken,verifyAdmin,async (req, res) => {
-    try {
-      const [
+app.get("/admin/analytics", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const [
+      totalUsers,
+      totalEquipments,
+      totalBookings,
+      pendingApprovals,
+      completedRentals,
+      revenueResult,
+    ] = await Promise.all([
+      usersCollection.countDocuments(),
+
+      equipmentsCollection.countDocuments(),
+
+      bookingsCollection.countDocuments(),
+
+      equipmentsCollection.countDocuments({
+        status: "pending",
+      }),
+
+      bookingsCollection.countDocuments({
+        bookingStatus: "completed",
+      }),
+
+      paymentsCollection
+        .aggregate([
+          {
+            $match: {
+              paymentStatus: "paid",
+            },
+          },
+          {
+            $group: {
+              _id: null,
+              totalRevenue: {
+                $sum: "$amount",
+              },
+            },
+          },
+        ])
+        .toArray(),
+    ]);
+
+    const totalRevenue = revenueResult[0]?.totalRevenue || 0;
+
+    res.send({
+      success: true,
+      analytics: {
         totalUsers,
         totalEquipments,
         totalBookings,
         pendingApprovals,
         completedRentals,
-        revenueResult,
-      ] = await Promise.all([
-        usersCollection.countDocuments(),
+        totalRevenue,
+      },
+    });
+  } catch (error) {
+    console.error("Admin analytics error:", error);
 
-        equipmentsCollection.countDocuments(),
-
-        bookingsCollection.countDocuments(),
-
-        equipmentsCollection.countDocuments({
-          status: "pending",
-        }),
-
-        bookingsCollection.countDocuments({
-          bookingStatus: "completed",
-        }),
-
-        paymentsCollection
-          .aggregate([
-            {
-              $match: {
-                paymentStatus: "paid",
-              },
-            },
-            {
-              $group: {
-                _id: null,
-                totalRevenue: {
-                  $sum: "$amount",
-                },
-              },
-            },
-          ])
-          .toArray(),
-      ]);
-
-      const totalRevenue = revenueResult[0]?.totalRevenue || 0;
-
-      res.send({
-        success: true,
-        analytics: {
-          totalUsers,
-          totalEquipments,
-          totalBookings,
-          pendingApprovals,
-          completedRentals,
-          totalRevenue,
-        },
-      });
-    } catch (error) {
-      console.error("Admin analytics error:", error);
-
-      res.status(500).send({
-        success: false,
-        message: "Failed to fetch analytics",
-      });
-    }
-  },
-);
+    res.status(500).send({
+      success: false,
+      message: "Failed to fetch analytics",
+    });
+  }
+});
 
 // monthly bookings for charts:
-app.get("/admin/monthly-bookings",verifyToken,verifyAdmin,async (req, res) => {
+app.get(
+  "/admin/monthly-bookings",
+  verifyToken,
+  verifyAdmin,
+  async (req, res) => {
     try {
       const result = await bookingsCollection
         .aggregate([
@@ -987,10 +997,85 @@ app.get("/admin/monthly-bookings",verifyToken,verifyAdmin,async (req, res) => {
   },
 );
 
+// :::::::::::::::::::::owner analytics:::::::::::::::::::::://
+// Owner Analytics
+app.get("/owner/analytics", verifyToken, verifyOwner, async (req, res) => {
+  try {
+    // Logged-in owner's ID
+    const ownerId = req.user._id.toString();
 
+    // Total Listed Equipment
+    const totalListedEquipment = await equipmentsCollection.countDocuments({
+      ownerId: ownerId,
+    });
+    // Completed Rentals
+    const completedRentals = await bookingsCollection.countDocuments({
+      ownerId,
+      bookingStatus: "completed",
+    });
+    // Total Earnings
+    const earningsResult = await paymentsCollection
+      .aggregate([
+        {
+          $match: {
+            ownerId,
+            paymentStatus: "paid",
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            totalEarnings: {
+              $sum: "$amount",
+            },
+          },
+        },
+      ])
+      .toArray();
 
+    const totalEarnings = earningsResult[0]?.totalEarnings || 0;
 
+    const monthlyEarnings = await paymentsCollection
+      .aggregate([
+        { $match: { ownerId, paymentStatus: "paid" } },
+        {
+          $group: {
+            _id: {
+              year: { $year: { date: "$createdAt", timezone: "Asia/Dhaka" } },
+              month: { $month: { date: "$createdAt", timezone: "Asia/Dhaka" } },
+            },
+            totalEarnings: {
+              $sum: "$amount",
+            },
+          },
+        },
+        {
+          $sort: {
+            "_id.year": 1,
+            "_id.month": 1,
+          },
+        },
+      ])
+      .toArray();
 
+    res.send({
+      success: true,
+      analytics: {
+        totalListedEquipment,
+        completedRentals,
+        totalEarnings,
+        monthlyEarnings,
+      },
+    });
+  } catch (error) {
+    console.error("Owner analytics error:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to fetch owner analytics",
+    });
+  }
+});
 
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
