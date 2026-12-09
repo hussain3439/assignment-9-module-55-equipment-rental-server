@@ -590,6 +590,9 @@ app.get("/bookings/:id", verifyToken, async (req, res) => {
   const { id } = req.params;
 
   const userId = req.user._id.toString();
+  const query = { _id: new ObjectId(id) };
+  const booking = await bookingsCollection.findOne(query);
+
   if (
     req.user.role !== "admin" &&
     booking.customerId !== userId &&
@@ -598,8 +601,7 @@ app.get("/bookings/:id", verifyToken, async (req, res) => {
     return res.status(403).send({ success: false, message: "Forbidden" });
   }
 
-  const query = { _id: new ObjectId(id) };
-  const booking = await bookingsCollection.findOne(query);
+  
   res.send({
     success: true,
     booking,
@@ -879,6 +881,119 @@ app.patch("/users/:id/role", verifyToken, verifyAdmin, async (req, res) => {
   const result = await usersCollection.updateOne(query, updatedDoc);
   res.send(result);
 });
+
+// :::::::::::::::::::::admin analytics::::::::::::::::::::://
+// Admin Analytics
+// Admin Analytics
+app.get("/admin/analytics",verifyToken,verifyAdmin,async (req, res) => {
+    try {
+      const [
+        totalUsers,
+        totalEquipments,
+        totalBookings,
+        pendingApprovals,
+        completedRentals,
+        revenueResult,
+      ] = await Promise.all([
+        usersCollection.countDocuments(),
+
+        equipmentsCollection.countDocuments(),
+
+        bookingsCollection.countDocuments(),
+
+        equipmentsCollection.countDocuments({
+          status: "pending",
+        }),
+
+        bookingsCollection.countDocuments({
+          bookingStatus: "completed",
+        }),
+
+        paymentsCollection
+          .aggregate([
+            {
+              $match: {
+                paymentStatus: "paid",
+              },
+            },
+            {
+              $group: {
+                _id: null,
+                totalRevenue: {
+                  $sum: "$amount",
+                },
+              },
+            },
+          ])
+          .toArray(),
+      ]);
+
+      const totalRevenue = revenueResult[0]?.totalRevenue || 0;
+
+      res.send({
+        success: true,
+        analytics: {
+          totalUsers,
+          totalEquipments,
+          totalBookings,
+          pendingApprovals,
+          completedRentals,
+          totalRevenue,
+        },
+      });
+    } catch (error) {
+      console.error("Admin analytics error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to fetch analytics",
+      });
+    }
+  },
+);
+
+// monthly bookings for charts:
+app.get("/admin/monthly-bookings",verifyToken,verifyAdmin,async (req, res) => {
+    try {
+      const result = await bookingsCollection
+        .aggregate([
+          {
+            $group: {
+              _id: {
+                year: { $year: { $toDate: "$createdAt" } },
+                month: { $month: { $toDate: "$createdAt" } },
+              },
+              totalBookings: { $sum: 1 },
+            },
+          },
+          { $sort: { "_id.year": 1, "_id.month": 1 } },
+        ])
+        .toArray();
+
+      const monthlyBookings = result.map((item) => ({
+        year: item._id.year,
+        month: item._id.month,
+        totalBookings: item.totalBookings,
+      }));
+
+      res.send({ success: true, monthlyBookings });
+    } catch (error) {
+      console.error("Monthly bookings error:", error);
+      res.status(500).send({
+        success: false,
+        message: "Failed to fetch monthly bookings",
+      });
+    }
+  },
+);
+
+
+
+
+
+
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
 });
+
+export default app;
